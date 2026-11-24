@@ -8,38 +8,35 @@ import {
   RefreshCw,
   ShieldCheck,
   Workflow,
+  Wrench,
   XCircle,
 } from 'lucide-react'
-import DiffView from './DiffView'
+import ProposalSection from './ProposalSection'
+import type { DecisionAction, HealingIncident, IncidentStatus } from './types'
 
 const API_BASE = 'http://localhost:8080/api/webhook'
 const POLL_INTERVAL_MS = 5000
 
-type IncidentStatus = 'PENDING' | 'APPROVED' | 'REJECTED'
 type StatusFilter = 'ALL' | 'PENDING' | 'DONE'
 
 const FILTERS: { key: StatusFilter; label: string; matches: (s: IncidentStatus) => boolean }[] = [
   { key: 'ALL', label: 'Alle', matches: () => true },
   { key: 'PENDING', label: 'Pending', matches: (s) => s === 'PENDING' },
-  { key: 'DONE', label: 'Bearbeitet', matches: (s) => s === 'APPROVED' || s === 'REJECTED' },
+  { key: 'DONE', label: 'Bearbeitet', matches: (s) => s !== 'PENDING' },
 ]
-
-interface HealingIncident {
-  id: string
-  timestamp: string
-  workflow_id: string
-  workflow_name: string
-  failed_node: string
-  error_message: string
-  original_workflow_json: unknown
-  repaired_workflow_json: unknown
-  status: IncidentStatus
-}
 
 const STATUS_STYLES: Record<IncidentStatus, { label: string; className: string; icon: typeof Clock }> = {
   PENDING: { label: 'Pending', className: 'bg-amber-100 text-amber-800 ring-amber-200', icon: Clock },
   APPROVED: { label: 'Approved', className: 'bg-emerald-100 text-emerald-800 ring-emerald-200', icon: CheckCircle2 },
+  RESOLVED_MANUALLY: { label: 'Selbst behoben', className: 'bg-sky-100 text-sky-800 ring-sky-200', icon: Wrench },
   REJECTED: { label: 'Rejected', className: 'bg-slate-200 text-slate-700 ring-slate-300', icon: XCircle },
+  FAILED: { label: 'Fehlgeschlagen', className: 'bg-red-100 text-red-800 ring-red-200', icon: AlertTriangle },
+}
+
+const ACTION_LABELS: Record<DecisionAction, string> = {
+  approve: 'Freigabe',
+  'resolve-manually': 'Als selbst behoben markieren',
+  reject: 'Verwerfen',
 }
 
 function StatusBadge({ status }: { status: IncidentStatus }) {
@@ -58,7 +55,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [pendingAction, setPendingAction] = useState<'approve' | 'reject' | null>(null)
+  const [pendingAction, setPendingAction] = useState<DecisionAction | null>(null)
 
   const fetchIncidents = useCallback(async () => {
     try {
@@ -86,16 +83,24 @@ export default function App() {
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
   const selected = incidents.find((i) => i.id === selectedId) ?? null
 
-  const updateStatus = async (id: string, action: 'approve' | 'reject') => {
+  // approve / resolve-manually schicken die ID des gewählten Vorschlags mit, reject nicht
+  const decide = async (id: string, action: DecisionAction, proposalId?: string) => {
     setPendingAction(action)
     try {
-      const res = await fetch(`${API_BASE}/incidents/${id}/${action}`, { method: 'POST' })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const res = await fetch(`${API_BASE}/incidents/${id}/${action}`, {
+        method: 'POST',
+        headers: proposalId ? { 'Content-Type': 'application/json' } : undefined,
+        body: proposalId ? JSON.stringify({ proposal_id: proposalId }) : undefined,
+      })
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        throw new Error(body?.error ?? `HTTP ${res.status}`)
+      }
       const updated: HealingIncident = await res.json()
       setIncidents((prev) => prev.map((i) => (i.id === id ? updated : i)))
       setError(null)
     } catch (e) {
-      setError(`${action === 'approve' ? 'Approve' : 'Verwerfen'} fehlgeschlagen (${e instanceof Error ? e.message : e})`)
+      setError(`${ACTION_LABELS[action]} fehlgeschlagen (${e instanceof Error ? e.message : e})`)
     } finally {
       setPendingAction(null)
     }
@@ -186,14 +191,14 @@ export default function App() {
         </aside>
 
         {/* RECHTE SPALTE: Detailansicht */}
-        <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-hidden p-6">
+        <main className="min-w-0 flex-1 overflow-y-auto p-6">
           {!selected ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-400">
               <Workflow className="h-12 w-12" />
               <p>Wähle links einen Incident aus, um Details zu sehen.</p>
             </div>
           ) : (
-            <>
+            <div className="flex flex-col gap-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="min-w-0 flex-1 rounded-lg border border-red-200 bg-red-50 p-4">
                   <div className="flex items-center gap-2 text-base font-semibold text-red-900">
@@ -214,33 +219,34 @@ export default function App() {
 
                 <div className="flex shrink-0 flex-col items-end gap-2">
                   <StatusBadge status={selected.status} />
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => updateStatus(selected.id, 'reject')}
-                      disabled={selected.status !== 'PENDING' || pendingAction !== null}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {pendingAction === 'reject' ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />}
-                      Verwerfen
-                    </button>
-                    <button
-                      onClick={() => updateStatus(selected.id, 'approve')}
-                      disabled={selected.status !== 'PENDING' || pendingAction !== null}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {pendingAction === 'approve' ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                      Fix anwenden (Approve)
-                    </button>
-                  </div>
+                  <button
+                    onClick={() => decide(selected.id, 'reject')}
+                    disabled={selected.status !== 'PENDING' || pendingAction !== null}
+                    title="Keinen der Vorschläge verwenden"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {pendingAction === 'reject' ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />}
+                    Alle verwerfen
+                  </button>
                 </div>
               </div>
 
-              <DiffView
-                key={selected.id}
-                original={selected.original_workflow_json}
-                repaired={selected.repaired_workflow_json}
-              />
-            </>
+              {selected.status === 'FAILED' ? (
+                <div className="rounded-lg border border-red-200 bg-white p-4 text-sm text-red-800">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="h-4 w-4" /> Die KI-Analyse ist fehlgeschlagen
+                  </div>
+                  <p className="mt-1 font-mono text-xs break-words">{selected.error}</p>
+                </div>
+              ) : (
+                <ProposalSection
+                  key={selected.id}
+                  incident={selected}
+                  busyAction={pendingAction}
+                  onDecide={(action, proposalId) => decide(selected.id, action, proposalId)}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>
