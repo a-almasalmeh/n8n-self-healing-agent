@@ -5,6 +5,7 @@ import de.workflow.n8nHealingAgent.model.N8nWebhookPayload;
 import de.workflow.n8nHealingAgent.model.RepairAnalysis;
 import de.workflow.n8nHealingAgent.model.RepairProposal;
 import de.workflow.n8nHealingAgent.service.LlmService;
+import de.workflow.n8nHealingAgent.service.N8nApiService;
 import de.workflow.n8nHealingAgent.service.StudyLogService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -15,6 +16,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.List;
 import java.util.Map;
@@ -30,11 +33,13 @@ public class WebhookController {
 
     private final LlmService llmService;
     private final StudyLogService studyLogService;
+    private final N8nApiService n8nApiService;
     private final List<HealingIncident> incidents = new CopyOnWriteArrayList<>();
 
-    public WebhookController(LlmService llmService, StudyLogService studyLogService) {
+    public WebhookController(LlmService llmService, StudyLogService studyLogService, N8nApiService n8nApiService) {
         this.llmService = llmService;
         this.studyLogService = studyLogService;
+        this.n8nApiService = n8nApiService;
     }
 
     @PostMapping("/error")
@@ -105,12 +110,60 @@ public class WebhookController {
         }
 
         String proposalId = chosen == null ? null : chosen.getId();
-        if (!incident.resolve(newStatus, proposalId, repairMode, System.currentTimeMillis())) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "Incident wurde bereits entschieden (Status: " + incident.getStatus() + ")"));
+
+        // Gleicher Lock wie in HealingIncident.resolve(): Während zurückgeschrieben wird,
+        // wartet ein zweiter Klick auf dasselbe Incident (z. B. "Verwerfen"), bis das Ergebnis feststeht.
+        synchronized (incident) {
+            if (!"PENDING".equals(incident.getStatus())) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body(Map.of("error", "Incident wurde bereits entschieden (Status: " + incident.getStatus() + ")"));
+            }
+            if ("AUTOMATIC".equals(repairMode)) {
+                ResponseEntity<?> writeBackError = writeBackToN8n(incident, chosen);
+                if (writeBackError != null) {
+                    return writeBackError; // Incident bleibt PENDING, die Freigabe kann wiederholt werden
+                }
+            }
+            incident.resolve(newStatus, proposalId, repairMode, System.currentTimeMillis());
         }
 
         studyLogService.logDecision(incident, chosen);
         return ResponseEntity.ok(incident);
+    }
+
+    /**
+     * Schreibt den reparierten Workflow des gewählten Vorschlags nach n8n zurück.
+     * Gibt {@code null} zurück, wenn es geklappt hat, sonst die Fehlerantwort fürs Dashboard.
+     */
+    private ResponseEntity<?> writeBackToN8n(HealingIncident incident, RepairProposal chosen) {
+        String workflowId = incident.getWorkflow_id();
+        try {
+            // Wurde der Workflow seit dem Fehler in n8n geändert, würde das Zurückschreiben diese Änderung überschreiben.
+            // Ohne versionId (z. B. beim Test per curl) wird nicht geprüft.
+            Map<String, Object> original = incident.getOriginal_workflow_json();
+            Object versionAtError = original == null ? null : original.get("versionId");
+            if (versionAtError != null) {
+                Map<String, Object> current = n8nApiService.getWorkflow(workflowId);
+                Object currentVersion = current == null ? null : current.get("versionId");
+                if (!versionAtError.equals(currentVersion)) {
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error",
+                            "Der Workflow wurde in n8n geändert, seit der Fehler aufgetreten ist. "
+                                    + "Die Reparatur wurde nicht übernommen."));
+                }
+            }
+
+            n8nApiService.updateWorkflow(workflowId, chosen.getRepaired_workflow_json());
+            System.out.println("Reparatur nach n8n zurückgeschrieben: Workflow " + workflowId);
+            return null;
+        } catch (RestClientResponseException e) {
+            // n8n hat geantwortet, aber mit einem Fehlercode (z. B. 401 falscher Schlüssel, 404 unbekannte ID, 400 ungültiger Workflow)
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error",
+                    "n8n hat mit einem Fehler geantwortet (HTTP " + e.getStatusCode().value() + "): "
+                            + e.getResponseBodyAsString()));
+        } catch (RestClientException e) {
+            // keine Antwort von n8n, z. B. weil der Container nicht läuft
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error",
+                    "Verbindung zu n8n fehlgeschlagen: " + e.getMessage()));
+        }
     }
 }
