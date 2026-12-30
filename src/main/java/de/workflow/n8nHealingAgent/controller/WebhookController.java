@@ -153,7 +153,7 @@ public class WebhookController {
             }
 
             n8nApiService.updateWorkflow(workflowId, chosen.getRepaired_workflow_json());
-            System.out.println("Reparatur nach n8n zurückgeschrieben: Workflow " + workflowId);
+            System.out.println("Reparatur nach n8n zurückgeschrieben: Workflow " + incident.getWorkflow_name());
             return null;
         } catch (RestClientResponseException e) {
             // n8n hat geantwortet, aber mit einem Fehlercode (z. B. 401 falscher Schlüssel, 404 unbekannte ID, 400 ungültiger Workflow)
